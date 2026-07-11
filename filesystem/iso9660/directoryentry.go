@@ -124,7 +124,7 @@ func (de *directoryEntry) toBytes(skipExt bool, ceBlocks []uint32) ([][]byte, er
 		filenameBytes = ucs2StringToBytes(de.filename)
 	default:
 		// first validate the filename
-		err = validateFilename(de.filename, de.isSubdirectory, de.filesystem.suspEnabled)
+		err = validateFilename(de.filename, de.isSubdirectory, de.filesystem.suspEnabled, de.filesystem.omitVersionSuffix)
 		if err != nil {
 			nametype := "filename"
 			if de.isSubdirectory {
@@ -634,18 +634,20 @@ func timeToBytes(t time.Time) []byte {
 }
 
 // convert a string to ascii bytes, but only accept valid d-characters
-func validateFilename(s string, isDir, suspExtension bool) error {
+func validateFilename(s string, isDir, suspExtension, omitVersion bool) error {
 	var err error
 	if suspExtension {
 		err = validateSUSPFilename(s, isDir)
 	} else {
-		err = validateISOFilename(s, isDir)
+		err = validateISOFilename(s, isDir, omitVersion)
 	}
 	return err
 }
 
-// validateISOFilename validates a filename that is plain ISO9660-compliant (levels 2 & 3)
-func validateISOFilename(s string, isDir bool) error {
+// validateISOFilename validates a filename that is plain ISO9660-compliant (levels 2 & 3).
+// When omitVersion is set (FinalizeOptions.OmitVersionSuffix), the ";1" version suffix
+// is absent, so it is not required — matching the identifiers the writer emits.
+func validateISOFilename(s string, isDir, omitVersion bool) error {
 	var err error
 	// all allowed up to 30 characters, of A-Z,0-9,_
 	if isDir {
@@ -654,8 +656,13 @@ func validateISOFilename(s string, isDir bool) error {
 			err = fmt.Errorf("directory name must be of up to 30 characters from A-Z0-9_")
 		}
 	} else {
-		// filename also allowed an optional '.' plus up to 3 characters of A-Z,0-9,_, plus must have ";1"
-		re := regexp.MustCompile("^[A-Z0-9_]+(.[A-Z0-9_]*)?;1$")
+		// filename also allowed an optional '.' plus up to 3 characters of A-Z,0-9,_,
+		// followed by the ";1" version suffix, unless it has been omitted
+		versionSuffix := ";1"
+		if omitVersion {
+			versionSuffix = ""
+		}
+		re := regexp.MustCompile("^[A-Z0-9_]+(.[A-Z0-9_]*)?" + versionSuffix + "$")
 		switch {
 		case !re.MatchString(s):
 			err = fmt.Errorf("file name must be of characters from A-Z0-9_, followed by an optional '.' and an extension of the same characters")

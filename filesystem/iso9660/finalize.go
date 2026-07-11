@@ -1,6 +1,7 @@
 package iso9660
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"io/fs"
@@ -38,6 +39,22 @@ type FinalizeOptions struct {
 	VolumeIdentifier string
 	// PublisherIdentifier custom publisher identifier written to the PVD
 	PublisherIdentifier string
+	// OmitVersionSuffix drops the ";1" version suffix from every file
+	// identifier written to the primary (non-Joliet) directory records, and
+	// omits the trailing "." for extensionless files (e.g. "SHORTNAME.EXT" and
+	// bare "SHORTNAME" rather than "SHORTNAME.EXT;1" and "SHORTNAME.;1").
+	// ECMA-119 §7.5 mandates the version suffix, so this is a deliberate,
+	// well-precedented deviation: it is the equivalent of mkisofs/xorriso's -N
+	// (-omit-version-number), long used to master discs for readers that expect
+	// bare names. Joliet identifiers already omit the suffix and are unaffected.
+	OmitVersionSuffix bool
+	// SortDirectoryRecords orders the directory records within each directory
+	// extent by file identifier, ascending, as required by ECMA-119 §9.3. The
+	// "." and ".." records remain first. go-diskfs otherwise emits records in
+	// directory-walk order, which lenient readers accept but stricter ones do
+	// not. The sort key is the on-disc identifier, so it honours
+	// OmitVersionSuffix when that is also set.
+	SortDirectoryRecords bool
 }
 
 // finalizeFileInfo is a file info useful for finalization
@@ -140,13 +157,31 @@ func finalizeFileInfoFromFile(p, fullPath string, fi fs.FileInfo) (*finalizeFile
 }
 
 func (fi *finalizeFileInfo) Name() string {
-	// we are using plain iso9660 (without extensions), so just shortname possibly with extension
-	ret := fi.shortname
-	if !fi.isDir {
-		ret = fmt.Sprintf("%s.%s;1", fi.shortname, fi.extension)
+	// the canonical on-disc identifier carries the ";1" version suffix
+	return fi.identifier(false)
+}
+
+// identifier returns the ISO9660 file identifier written to this entry's
+// directory record. Directories are just the (upper-cased) shortname.
+//
+// For files the standard form is "SHORTNAME.EXT;1" (and "SHORTNAME.;1" when
+// there is no extension). When omitVersionSuffix is set the ";1" is dropped,
+// and an extensionless file also loses its trailing "." — yielding
+// "SHORTNAME.EXT" and bare "SHORTNAME". This mirrors mkisofs/xorriso's -N and is
+// used both as the value stored in the record and, in Finalize, as the key for
+// SortDirectoryRecords so the two stay consistent.
+func (fi *finalizeFileInfo) identifier(omitVersionSuffix bool) string {
+	// shortname/extension are already upper-cased
+	if fi.isDir {
+		return fi.shortname
 	}
-	// shortname already is ucased
-	return ret
+	if omitVersionSuffix {
+		if fi.extension == "" {
+			return fi.shortname
+		}
+		return fi.shortname + "." + fi.extension
+	}
+	return fmt.Sprintf("%s.%s;1", fi.shortname, fi.extension)
 }
 func (fi *finalizeFileInfo) Size() int64 {
 	return fi.size
@@ -208,7 +243,7 @@ func (fi *finalizeFileInfo) toDirectoryEntry(fsm *FileSystem, isSelf, isParent b
 		volumeSequence:           1,
 		filesystem:               fsm,
 		// we keep the full filename until after processing
-		filename: fi.Name(),
+		filename: fi.identifier(fsm.omitVersionSuffix),
 	}
 	// if it is root, and we have susp enabled, add the necessary entries
 	if fsm.suspEnabled {
@@ -393,11 +428,47 @@ func (fi *finalizeFileInfo) toJolietDirectory(fsm *FileSystem, jolietLocation, p
 		de := child.toJolietDirectoryEntry(fsm, false, false)
 		entries = append(entries, de)
 	}
+	// The primary tree is sorted by re-ordering fi.children in place, but that
+	// keys on the upper-cased 8.3 identifier, which is not the Joliet on-disc
+	// identifier. Re-sort the Joliet records here by their own UCS-2 key so the
+	// Joliet extent is §9.3-ordered too. This runs before the caller computes the
+	// extent size, so the size stays consistent with the serialized bytes.
+	if fsm.sortDirectoryRecords {
+		sortJolietChildren(entries)
+	}
 	d := &Directory{
 		directoryEntry: *self,
 		entries:        entries,
 	}
 	return d, nil
+}
+
+// sortJolietChildren orders a Joliet directory's child records (everything after
+// the "." and ".." entries at indices 0 and 1) by their on-disc UCS-2 file
+// identifier, ascending, per ECMA-119 §9.3. Joliet identifiers preserve original
+// case and are compared as the big-endian UCS-2 bytes actually written to disc,
+// so this differs from the primary tree's upper-cased 8.3 sort key. Keys are
+// computed once, not inside the comparator, to avoid re-encoding on every
+// comparison.
+func sortJolietChildren(entries []*directoryEntry) {
+	children := entries[2:]
+	if len(children) < 2 {
+		return
+	}
+	type keyed struct {
+		key []byte
+		de  *directoryEntry
+	}
+	ks := make([]keyed, len(children))
+	for i, de := range children {
+		ks[i] = keyed{key: ucs2StringToBytes(de.filename), de: de}
+	}
+	sort.SliceStable(ks, func(i, j int) bool {
+		return bytes.Compare(ks[i].key, ks[j].key) < 0
+	})
+	for i := range ks {
+		children[i] = ks[i].de
+	}
 }
 
 // calculateJolietDirectorySize calculates the byte size of a Joliet directory extent.
@@ -465,6 +536,26 @@ func (fi *finalizeFileInfo) collapseAndSortChildren() (dirs, files []*finalizeFi
 	return dirs, files
 }
 
+// sortChildren orders this directory's children in-place by their on-disc file
+// identifier, ascending, per ECMA-119 §9.3. A plain byte comparison reproduces
+// the standard's space-padded ordering: the pad byte (0x20) sorts below every
+// legal identifier byte, so a shorter identifier that is a prefix of a longer
+// one sorts first either way. The "." and ".." records are not part of
+// fi.children (toDirectory prepends them), so they always remain first.
+//
+// This must run before directory sizes are calculated, since both the size
+// calculation and the serialization iterate fi.children in order and the extent
+// size is pre-computed with "no record spans a block" padding — sorting only at
+// serialization time would desync the bytes from the allocated extent.
+func (fi *finalizeFileInfo) sortChildren(omitVersionSuffix bool) {
+	sort.SliceStable(fi.children, func(i, j int) bool {
+		return bytes.Compare(
+			[]byte(fi.children[i].identifier(omitVersionSuffix)),
+			[]byte(fi.children[j].identifier(omitVersionSuffix)),
+		) < 0
+	})
+}
+
 func (fi *finalizeFileInfo) findEntry(p string) (*finalizeFileInfo, error) {
 	// break path down into parts and levels
 	var (
@@ -527,6 +618,11 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 		fsm.suspEnabled = true
 		fsm.suspExtensions = append(fsm.suspExtensions, getRockRidgeExtension(rockRidge112))
 	}
+
+	// thread the writer options onto the filesystem so the directory-entry
+	// helpers (which only receive the FileSystem) can honour them
+	fsm.omitVersionSuffix = options.OmitVersionSuffix
+	fsm.sortDirectoryRecords = options.SortDirectoryRecords
 
 	/*
 		There is nothing in the iso9660 spec about the order of directories and files,
@@ -700,6 +796,17 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 			// save the child so we can add location late
 			e.size = uint32(child.size)
 			child.elToritoEntry = e
+		}
+	}
+
+	// order each directory's records per ECMA-119 §9.3 before sizes are
+	// computed. dirs holds every directory (root plus all descendants), and any
+	// El Torito boot-catalog/boot-file children have already been added/removed
+	// above, so sorting here reorders the final record set while leaving the
+	// flat block-placement order (dirs/files) untouched.
+	if fsm.sortDirectoryRecords {
+		for _, dir := range dirs {
+			dir.sortChildren(fsm.omitVersionSuffix)
 		}
 	}
 
