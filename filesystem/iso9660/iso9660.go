@@ -39,8 +39,9 @@ type FileSystem struct {
 	jolietPathTable *pathTable
 	jolietRootDir   *directoryEntry
 	// writer options, threaded from FinalizeOptions during Finalize
-	omitVersionSuffix    bool // drop the ";1" version suffix from file identifiers
-	sortDirectoryRecords bool // order directory records per ECMA-119 §9.3
+	omitVersionSuffix     bool // drop the ";1" version suffix from file identifiers
+	sortDirectoryRecords  bool // order directory records per ECMA-119 §9.3
+	untranslatedFilenames bool // write original names verbatim (no 8.3 translation)
 }
 
 // Equal compare if two filesystems are equal

@@ -329,7 +329,7 @@ func TestCollisionResolution(t *testing.T) {
 			}
 
 			// Run walkTree which also resolves collisions
-			_, dirList, err := walkTree(tmpDir)
+			_, dirList, err := walkTree(tmpDir, false)
 			if err != nil {
 				t.Fatalf("walkTree failed: %v", err)
 			}

@@ -124,7 +124,7 @@ func (de *directoryEntry) toBytes(skipExt bool, ceBlocks []uint32) ([][]byte, er
 		filenameBytes = ucs2StringToBytes(de.filename)
 	default:
 		// first validate the filename
-		err = validateFilename(de.filename, de.isSubdirectory, de.filesystem.suspEnabled, de.filesystem.omitVersionSuffix)
+		err = validateFilename(de.filename, de.isSubdirectory, de.filesystem.suspEnabled, de.filesystem.omitVersionSuffix, de.filesystem.untranslatedFilenames)
 		if err != nil {
 			nametype := "filename"
 			if de.isSubdirectory {
@@ -634,14 +634,45 @@ func timeToBytes(t time.Time) []byte {
 }
 
 // convert a string to ascii bytes, but only accept valid d-characters
-func validateFilename(s string, isDir, suspExtension, omitVersion bool) error {
-	var err error
-	if suspExtension {
-		err = validateSUSPFilename(s, isDir)
-	} else {
-		err = validateISOFilename(s, isDir, omitVersion)
+func validateFilename(s string, isDir, suspExtension, omitVersion, untranslated bool) error {
+	switch {
+	case untranslated:
+		// names are written verbatim; only enforce what keeps the record well-formed
+		return validateUntranslatedFilename(s)
+	case suspExtension:
+		return validateSUSPFilename(s, isDir)
+	default:
+		return validateISOFilename(s, isDir, omitVersion)
 	}
-	return err
+}
+
+// validateUntranslatedFilename validates a name written verbatim to the primary
+// directory records (FinalizeOptions.UntranslatedFilenames). The name is used
+// as-is, so only the constraints that keep the record well-formed are enforced:
+//   - non-empty, and no NUL or '/';
+//   - ASCII only — the identifier is written one byte per character, so a
+//     non-ASCII (multi-byte) name cannot be represented faithfully and is
+//     rejected rather than mis-encoded (this also keeps len(name) equal to the
+//     on-disc identifier length used for the size limit below);
+//   - short enough that the directory record (33-byte header + identifier +
+//     optional pad) fits the 255-byte limit of the single-byte record-length
+//     field.
+func validateUntranslatedFilename(s string) error {
+	const maxUntranslatedNameLen = 255 - 33 - 1 // 221 bytes
+	switch {
+	case s == "":
+		return fmt.Errorf("file name must not be empty")
+	case len(s) > maxUntranslatedNameLen:
+		return fmt.Errorf("untranslated file name must be at most %d bytes, got %d: %q", maxUntranslatedNameLen, len(s), s)
+	case strings.ContainsAny(s, "\x00/"):
+		return fmt.Errorf("untranslated file name must not contain '/' or null characters: %q", s)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] > 0x7f {
+			return fmt.Errorf("untranslated file name must contain only ASCII characters: %q", s)
+		}
+	}
+	return nil
 }
 
 // validateISOFilename validates a filename that is plain ISO9660-compliant (levels 2 & 3).

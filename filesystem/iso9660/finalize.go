@@ -53,8 +53,21 @@ type FinalizeOptions struct {
 	// "." and ".." records remain first. go-diskfs otherwise emits records in
 	// directory-walk order, which lenient readers accept but stricter ones do
 	// not. The sort key is the on-disc identifier, so it honours
-	// OmitVersionSuffix when that is also set.
+	// OmitVersionSuffix (and UntranslatedFilenames) when those are also set.
 	SortDirectoryRecords bool
+	// UntranslatedFilenames writes each entry's original name verbatim into the
+	// primary (non-Joliet) directory records and path table: full length, mixed
+	// case, and no ";1" version suffix, instead of the default upper-cased 8.3
+	// translation. This is the equivalent of mkisofs/xorriso's -U
+	// (--untranslated-filenames) / ISO 9660:1999 (iso-level 4), used to master
+	// discs whose readers need the exact source names (e.g. long, case-sensitive
+	// paths that would otherwise collide when truncated to 8.3). It implies the
+	// version-less form, so OmitVersionSuffix is redundant when this is set.
+	// Names are limited by the ISO9660 directory record size (identifiers up to
+	// roughly 220 bytes); longer names are rejected. Independent of Joliet.
+	// Intended for use without RockRidge, whose system-use entries compete for
+	// the same per-record space.
+	UntranslatedFilenames bool
 }
 
 // finalizeFileInfo is a file info useful for finalization
@@ -113,6 +126,9 @@ type finalizeFileInfo struct {
 	// then this content is used, rather than anything on disk.
 	content []byte
 	serial  uint64
+	// untranslated, when set, causes the on-disc identifier to be the original
+	// name verbatim (no 8.3 translation, no ";1"); see FinalizeOptions.UntranslatedFilenames
+	untranslated bool
 }
 
 func finalizeFileInfoFromFile(p, fullPath string, fi fs.FileInfo) (*finalizeFileInfo, error) {
@@ -170,7 +186,15 @@ func (fi *finalizeFileInfo) Name() string {
 // "SHORTNAME.EXT" and bare "SHORTNAME". This mirrors mkisofs/xorriso's -N and is
 // used both as the value stored in the record and, in Finalize, as the key for
 // SortDirectoryRecords so the two stay consistent.
+//
+// When fi.untranslated is set the original name is returned verbatim (mixed
+// case, full length, no version suffix), the equivalent of mkisofs -U; the
+// omitVersionSuffix argument is then irrelevant as the untranslated form never
+// carries a version.
 func (fi *finalizeFileInfo) identifier(omitVersionSuffix bool) string {
+	if fi.untranslated {
+		return fi.name
+	}
 	// shortname/extension are already upper-cased
 	if fi.isDir {
 		return fi.shortname
@@ -613,6 +637,16 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 		return fmt.Errorf("cannot finalize an already finalized filesystem")
 	}
 
+	// UntranslatedFilenames writes long verbatim identifiers into the primary
+	// records; RockRidge's system-use entries compete for the same 255-byte
+	// per-record budget, so a long untranslated name can leave no room even for
+	// the mandatory continuation-area pointer. Reject the combination rather than
+	// risk a malformed record. (RockRidge already carries full names via NM
+	// entries, so the two are not needed together.)
+	if options.UntranslatedFilenames && options.RockRidge {
+		return fmt.Errorf("UntranslatedFilenames is not supported together with RockRidge")
+	}
+
 	// did we ask for susp?
 	if options.RockRidge {
 		fsm.suspEnabled = true
@@ -623,6 +657,7 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 	// helpers (which only receive the FileSystem) can honour them
 	fsm.omitVersionSuffix = options.OmitVersionSuffix
 	fsm.sortDirectoryRecords = options.SortDirectoryRecords
+	fsm.untranslatedFilenames = options.UntranslatedFilenames
 
 	/*
 		There is nothing in the iso9660 spec about the order of directories and files,
@@ -670,7 +705,7 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 	}
 
 	// 3- build out file tree
-	fileList, dirList, err := walkTree(fsm.Workspace())
+	fileList, dirList, err := walkTree(fsm.Workspace(), fsm.untranslatedFilenames)
 	if err != nil {
 		return fmt.Errorf("error walking tree: %v", err)
 	}
@@ -752,16 +787,17 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 		catSize := int64(len(bootcat))
 		now := time.Now()
 		catEntry = &finalizeFileInfo{
-			content:    bootcat,
-			size:       catSize,
-			path:       catname,
-			name:       path.Base(catname),
-			shortname:  shortname,
-			extension:  extension,
-			blocks:     calculateBlocks(catSize, fsm.blocksize),
-			modTime:    now,
-			accessTime: now,
-			changeTime: now,
+			content:      bootcat,
+			size:         catSize,
+			path:         catname,
+			name:         path.Base(catname),
+			shortname:    shortname,
+			extension:    extension,
+			blocks:       calculateBlocks(catSize, fsm.blocksize),
+			modTime:      now,
+			accessTime:   now,
+			changeTime:   now,
+			untranslated: fsm.untranslatedFilenames,
 		}
 		// make it the first file
 		files = append([]*finalizeFileInfo{catEntry}, files...)
@@ -1315,7 +1351,7 @@ func createJolietPathTable(dirs []*finalizeFileInfo, jolietLocations []uint32) *
 	}
 }
 
-func walkTree(workspace string) ([]*finalizeFileInfo, map[string]*finalizeFileInfo, error) {
+func walkTree(workspace string, untranslated bool) ([]*finalizeFileInfo, map[string]*finalizeFileInfo, error) {
 	var (
 		dirList         = make(map[string]*finalizeFileInfo)
 		fileList        = make([]*finalizeFileInfo, 0)
@@ -1343,6 +1379,7 @@ func walkTree(workspace string) ([]*finalizeFileInfo, map[string]*finalizeFileIn
 		if err != nil {
 			return err
 		}
+		entry.untranslated = untranslated
 		entry.serial = serial
 		serial++
 
@@ -1368,22 +1405,26 @@ func walkTree(workspace string) ([]*finalizeFileInfo, map[string]*finalizeFileIn
 			}
 		}
 
-		// Add to collision groups (for both files and directories)
-		// Build collision key: parent path + truncated 8.3 name
-		truncated := entry.shortname
-		if entry.extension != "" {
-			truncated += "." + entry.extension
-		}
-		collisionKey := parentDir + "/" + truncated
-		if collisionGroups[collisionKey] == nil {
-			collisionGroups[collisionKey] = &collisionGroup{
-				files:     make([]*finalizeFileInfo, 0),
-				parent:    parentDirInfo,
-				basename:  entry.shortname,
-				extension: entry.extension,
+		// Untranslated names are used verbatim and are already unique within a
+		// directory, so 8.3 collision tracking/resolution does not apply.
+		if !untranslated {
+			// Add to collision groups (for both files and directories)
+			// Build collision key: parent path + truncated 8.3 name
+			truncated := entry.shortname
+			if entry.extension != "" {
+				truncated += "." + entry.extension
 			}
+			collisionKey := parentDir + "/" + truncated
+			if collisionGroups[collisionKey] == nil {
+				collisionGroups[collisionKey] = &collisionGroup{
+					files:     make([]*finalizeFileInfo, 0),
+					parent:    parentDirInfo,
+					basename:  entry.shortname,
+					extension: entry.extension,
+				}
+			}
+			collisionGroups[collisionKey].files = append(collisionGroups[collisionKey].files, entry)
 		}
-		collisionGroups[collisionKey].files = append(collisionGroups[collisionKey].files, entry)
 		return nil
 	})
 	if err != nil {
